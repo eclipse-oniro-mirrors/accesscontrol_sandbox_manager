@@ -23,6 +23,10 @@
 #include "sandbox_error.h"
 #include "sandbox_glob_pattern.h"
 #include "sandbox_log.h"
+#include "network/sandbox_net.h"
+#include "sandbox_utils.h"
+
+#include <arpa/inet.h>
 #include <cstdlib>
 #include <iostream>
 #include <cstring>
@@ -231,9 +235,83 @@ static int ParseOperationControlScope(cJSON *ruleGroupItem, SandboxPolicyScope &
     return SANDBOX_SUCCESS;
 }
 
-// Parse the Network object (optional). When Network is present its DefaultAction is
-// REQUIRED and must be "deny" or "allow": a network policy always states an explicit
-// default, unlike File/Process. "ask"/"none"/absent are all rejected.
+// The sbxMark must be an agent-issuable mark: the ".2" of one of the
+// pool's first SANDBOX_AGENT_POOL_SUBNETS /30 subnets. The range is
+// deliberately narrow: a mark inside a subnet the device is attached to
+// would have the host veth end claim that subnet's gateway and break the
+// device's own routing. inet_pton also rejects anything that is not a
+// dotted-quad IPv4 literal.
+static bool IsSbxMarkAddress(const std::string &ip)
+{
+    struct in_addr addr = {};
+    if (inet_pton(AF_INET, ip.c_str(), &addr) != 1) {
+        return false;
+    }
+    return IsAgentIssuableMark(ntohl(addr.s_addr));
+}
+
+// Parse the optional Network.ProxyEndpoint: an "ip:port" string whose ip must
+// be exactly 127.0.0.1 and whose port must be 1024..65535 (the proxy runs
+// without capabilities, so a privileged port must fail here, not at
+// bring-up). Absent leaves found=false and out untouched.
+static int ParseNetworkProxyEndpoint(cJSON *networkObj, bool &found, std::string &out)
+{
+    int ret = ParseOptionalStringField(networkObj, "ProxyEndpoint", out, found);
+    if (ret != SANDBOX_SUCCESS) {
+        SANDBOX_LOGE("Parse config field 'Network.ProxyEndpoint' failed, ret=%{public}d", ret);
+        return ret;
+    }
+    if (!found) {
+        return SANDBOX_SUCCESS;
+    }
+    std::string ip;
+    uint16_t port = 0;
+    if (!SplitIpPort(out, ip, port) || ip != NETWORK_PROXY_LOOPBACK_IP ||
+        port < MIN_UNPRIVILEGED_PORT) {
+        std::cerr << "Error: Config field 'Network.ProxyEndpoint' must be exactly \"" <<
+                      NETWORK_PROXY_LOOPBACK_IP << ":<port>\" with port >= " <<
+                      MIN_UNPRIVILEGED_PORT << " (e.g. \"127.0.0.1:8080\"): " <<
+                      out << std::endl;
+        SANDBOX_LOGE("Config field 'Network.ProxyEndpoint' must be exactly "
+            "%{public}s:<port> with port >= %{public}u: %{public}s",
+            NETWORK_PROXY_LOOPBACK_IP, static_cast<unsigned>(MIN_UNPRIVILEGED_PORT),
+            out.c_str());
+        return SANDBOX_ERR_CONFIG_INVALID;
+    }
+    return SANDBOX_SUCCESS;
+}
+
+// Parse the optional Network.SbxMark: an agent-issued address that is a
+// usable host address of its /30 (low two bits 10). Absent leaves
+// found=false and out untouched.
+static int ParseNetworkSbxMark(cJSON *networkObj, bool &found, std::string &out)
+{
+    int ret = ParseOptionalStringField(networkObj, "SbxMark", out, found);
+    if (ret != SANDBOX_SUCCESS) {
+        SANDBOX_LOGE("Parse config field 'Network.SbxMark' failed, ret=%{public}d", ret);
+        return ret;
+    }
+    if (!found) {
+        return SANDBOX_SUCCESS;
+    }
+    if (!IsSbxMarkAddress(out)) {
+        std::cerr << "Error: Config field 'Network.SbxMark' must be an address of the "
+                     "agent-issued range of 10.150.0.0/16 that is a usable host address of "
+                     "its /30 (the low two bits must be 10, e.g. \"10.150.0.2\"): " <<
+                     out << std::endl;
+        SANDBOX_LOGE("Config field 'Network.SbxMark' must be an address of the agent-issued "
+            "range of 10.150.0.0/16 and a host address of its /30 (low bits 10): %{public}s",
+            out.c_str());
+        return SANDBOX_ERR_CONFIG_INVALID;
+    }
+    return SANDBOX_SUCCESS;
+}
+
+// Parse the Network object (optional). DefaultAction is REQUIRED and admits
+// only "deny"/"allow". ProxyEndpoint and SbxMark are optional, with a one-way
+// pairing: a SbxMark requires a ProxyEndpoint, while a ProxyEndpoint alone is
+// the auto-allocation mode. Both are range-checked when present, so a
+// Network object never lands half-configured.
 static int ParseNetworkOperationControl(cJSON *ruleGroupItem,
     bool &hasNetwork, SandboxPolicyNetworkConfig &networkRules)
 {
@@ -265,6 +343,23 @@ static int ParseNetworkOperationControl(cJSON *ruleGroupItem,
         return SANDBOX_ERR_CONFIG_INVALID;
     }
     networkRules.defaultAction = actionIt->second;
+    bool hasProxyEndpoint = false;
+    bool hasSbxMark = false;
+    ret = ParseNetworkProxyEndpoint(networkObj, hasProxyEndpoint, networkRules.proxyEndpoint);
+    if (ret != SANDBOX_SUCCESS) {
+        return ret;
+    }
+    ret = ParseNetworkSbxMark(networkObj, hasSbxMark, networkRules.sbxMark);
+    if (ret != SANDBOX_SUCCESS) {
+        return ret;
+    }
+    if (hasSbxMark && !hasProxyEndpoint) {
+        std::cerr << "Error: Config field 'Network.SbxMark' requires 'Network.ProxyEndpoint' "
+                     "to be configured as well" << std::endl;
+        SANDBOX_LOGE("Config field 'Network.SbxMark' requires 'Network.ProxyEndpoint' to be "
+            "configured as well");
+        return SANDBOX_ERR_CONFIG_INVALID;
+    }
     hasNetwork = true;
     return SANDBOX_SUCCESS;
 }

@@ -49,6 +49,8 @@ constexpr unsigned int ESCAPED_BYTE_MAX = 0xFF;
 constexpr std::string_view STATUS_GROUPS_KEY = "Groups:";
 constexpr size_t MAX_STATUS_GROUPS = 65536;
 constexpr uint64_t INVALID_GID = static_cast<gid_t>(-1);
+constexpr uint64_t PORT_MIN = 1;
+constexpr uint64_t PORT_MAX = 65535;
 } // namespace
 
 bool IsPcMode(bool defaultValue)
@@ -104,6 +106,23 @@ bool ParseStatusGroups(const std::string &status, std::vector<gid_t> &groups)
         return true;
     }
     return false;
+}
+
+bool SplitIpPort(const std::string &endpoint, std::string &ip, uint16_t &port)
+{
+    const size_t colon = endpoint.rfind(':');
+    if (colon == std::string::npos || colon == 0 || colon + 1 == endpoint.size() ||
+        endpoint.substr(0, colon).find(':') != std::string::npos) {
+        return false;
+    }
+    const std::string portText = endpoint.substr(colon + 1);
+    uint64_t parsed = 0;
+    if (!ParseDecimalU64(portText, parsed) || parsed < PORT_MIN || parsed > PORT_MAX) {
+        return false;
+    }
+    ip = endpoint.substr(0, colon);
+    port = static_cast<uint16_t>(parsed);
+    return true;
 }
 
 // Helper function to resolve the absolute path securely.

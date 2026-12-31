@@ -27,14 +27,19 @@ if(!defined(ohos_lite)) {
       "src/sandbox_utils.cpp",
     ]
 
-    # The op-control delivery chain, the monitor, its socket transport and the
-    # device event parser it reads through all exist to serve the shell sandbox.
+    # The op-control delivery chain, the monitor, its socket transport, the
+    # device event parser it reads through, and the netns handle pinning steps
+    # that carry it between namespaces all exist to serve the shell sandbox.
     # Where it is off, the config parser refuses type "shell", so this code would
     # be unreachable - compiled in, but never entered. Dropping the translation
     # units removes it outright instead.
     if (sandbox_manager_shell_sandbox) {
       sources += [
         "src/sandbox_credential.cpp",
+        "src/network/sandbox_net.cpp",
+        "src/network/sandbox_netlink.cpp",
+        "src/network/sandbox_xt.cpp",
+        "src/network/sandbox_xt_apply.cpp",
         "src/sandbox_op_control_deliver.cpp",
         "src/sandbox_policy.cpp",
         "src/sandbox_glob_pattern.cpp",

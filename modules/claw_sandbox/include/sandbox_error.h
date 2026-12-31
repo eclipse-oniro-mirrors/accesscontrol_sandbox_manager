@@ -132,6 +132,15 @@ enum SandboxError : int {
     // failed. Only raised when a limit was asked for; without one the cgroup
     // placement is best-effort accounting.
     SANDBOX_ERR_RESOURCE_LIMIT_FAILED  = -52,
+
+    /* ---- the sandbox network bring-up: -53 .. -59 ------------------------ */
+    SANDBOX_ERR_NETWORK_VETH_FAILED     = -53,  // veth pair creation failed
+    SANDBOX_ERR_NETWORK_LINK_FAILED     = -54,  // interface address / link setup failed
+    SANDBOX_ERR_NETWORK_ROUTE_FAILED    = -55,  // route installation failed
+    SANDBOX_ERR_NETWORK_IPTABLES_FAILED = -56,  // traffic-drainage rule installation failed
+    SANDBOX_ERR_NETWORK_MARK_CONFLICT   = -57,  // SbxMark or a global network resource is in use
+    SANDBOX_ERR_NETWORK_LOCK_FAILED     = -58,  // network resource lock unavailable
+    SANDBOX_ERR_NETWORK_POOL_EXHAUSTED  = -59,  // no free /30 subnet in the auto-allocation range
 };
 
 /*

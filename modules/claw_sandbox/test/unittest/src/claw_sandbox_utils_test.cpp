@@ -18,6 +18,7 @@
 #include "scoped_pc_mode.h"
 #include "securec.h"
 
+#include <cerrno>
 #include <climits>
 #include <cstdint>
 #include <cstdio>
@@ -476,6 +477,72 @@ HWTEST_F(ClawSandboxUtilsTest, IsFdSameFileAsPath001, TestSize.Level0)
     close(otherFd);
     EXPECT_FALSE(IsFdSameFileAsPath(closedFd, other));
     unlink(other.c_str());
+}
+
+// ==================== SplitIpPort tests ====================
+
+/**
+ * @tc.name: SplitIpPort001
+ * @tc.desc: A well-formed "ip:port" splits into its two halves, including
+ *           both ends of the port range
+ * @tc.type: FUNC
+ * @tc.require:
+ */
+HWTEST_F(ClawSandboxUtilsTest, SplitIpPort001, TestSize.Level0)
+{
+    std::string ip;
+    uint16_t port = 0;
+
+    EXPECT_TRUE(SplitIpPort("127.0.0.1:8080", ip, port));
+    EXPECT_EQ("127.0.0.1", ip);
+    EXPECT_EQ(8080, port);
+
+    EXPECT_TRUE(SplitIpPort("10.150.0.2:1", ip, port));
+    EXPECT_EQ("10.150.0.2", ip);
+    EXPECT_EQ(1, port);
+
+    EXPECT_TRUE(SplitIpPort("1.2.3.4:65535", ip, port));
+    EXPECT_EQ("1.2.3.4", ip);
+    EXPECT_EQ(65535, port);
+}
+
+/**
+ * @tc.name: SplitIpPort002
+ * @tc.desc: The port half must be a whole number in 1..65535: a zero or
+ *           overflowing port and a port that is not purely digits are all
+ *           rejected rather than truncated
+ * @tc.type: FUNC
+ * @tc.require:
+ */
+HWTEST_F(ClawSandboxUtilsTest, SplitIpPort002, TestSize.Level0)
+{
+    std::string ip;
+    uint16_t port = 0;
+    EXPECT_FALSE(SplitIpPort("1.2.3.4:0", ip, port));
+    EXPECT_FALSE(SplitIpPort("1.2.3.4:65536", ip, port));
+    EXPECT_FALSE(SplitIpPort("1.2.3.4:abc", ip, port));
+    EXPECT_FALSE(SplitIpPort("1.2.3.4:12abc", ip, port));
+    EXPECT_FALSE(SplitIpPort("1.2.3.4:-1", ip, port));  // a sign is not a digit
+}
+
+/**
+ * @tc.name: SplitIpPort003
+ * @tc.desc: The form is "ip:port" and nothing else: no colon, an empty half,
+ *           a second colon (an IPv6-shaped text) or an empty input are all
+ *           rejected
+ * @tc.type: FUNC
+ * @tc.require:
+ */
+HWTEST_F(ClawSandboxUtilsTest, SplitIpPort003, TestSize.Level0)
+{
+    std::string ip;
+    uint16_t port = 0;
+    EXPECT_FALSE(SplitIpPort("1.2.3.4", ip, port));
+    EXPECT_FALSE(SplitIpPort(":8080", ip, port));
+    EXPECT_FALSE(SplitIpPort("1.2.3.4:", ip, port));
+    EXPECT_FALSE(SplitIpPort("::1:8080", ip, port));
+    EXPECT_FALSE(SplitIpPort("1.2.3.4:8080:9090", ip, port));
+    EXPECT_FALSE(SplitIpPort("", ip, port));
 }
 
 } // namespace SANDBOX

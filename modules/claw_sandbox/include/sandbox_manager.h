@@ -30,6 +30,9 @@
 #include "sandbox_device_ioctl.h"
 #include "sandbox_error.h"
 #include "sandbox_resources.h"
+#ifdef CONFIG_SHELL_SANDBOX
+#include "network/sandbox_net.h"
+#endif
 
 namespace OHOS {
 namespace AccessControl {
@@ -188,6 +191,9 @@ private:
     int DispatchDecBatches(const std::vector<std::string>& decPaths, uint64_t tokenId, uint64_t timestamp);
     int ApplyDecPolicies();
     int PreDecDenyPaths();
+    int SaveHostNetns();
+    int SaveSandboxNetns();
+    const SandboxPolicyNetworkConfig *FindNetworkProxyRules() const;
 #endif
     int ForkAfterUnshare();
     // The two sides of ForkAfterUnshare. ParentAfterFork never returns; the code
@@ -254,6 +260,45 @@ private:
     int DeliverExecuterInit();
     int SetEncapsProcFlag();
     int SetSandboxPathMark();
+    // Opens the stable lock directory before the mount namespace is replaced;
+    // each short transaction opens the lock file through this fd, so no lock
+    // fd is inherited across fork.
+    int OpenNetworkLockDir();
+    void CloseNetworkLockDir();
+    // Leases the /30 subnet before the fork, so the monitor parent - not the
+    // exec'd child - holds the lease fd for the sandbox's runtime.
+    int LeaseNetworkSubnet();
+    // Child side of the fork: closes the inherited lease fd so it can never
+    // reach the sandboxed command; the parent's own fd keeps the lease.
+    void DropInheritedSubnetLease();
+    // The port lease follows the subnet lease: taken by the pre-fork parent,
+    // released by the last port user's CleanupDrainage.
+    int AcquirePortLease();
+    void ClosePortLease();
+    // Child side of the fork, same reason as DropInheritedSubnetLease.
+    void DropInheritedPortLock();
+    int SetupNetwork();
+    int PrepareNetworkParams();
+    // SetupNetwork's link steps, in the order RunNetworkSetupSteps runs
+    // them once the drainage lane has finished and reported its table.
+    int CreateVethPair();
+    int ConfigureHostLink();
+    int AddHostBackRoute();
+    int EnterSandboxNetns();
+    int EnterHostNetns();
+    int ConfigureSandboxLink();
+    int RunNetworkSetupSteps();
+    // Runs the drainage lane to completion and fills the route table its
+    // return rules landed in; the caller tears the network down on failure.
+    int RunDrainageLane(uint32_t &sandboxRouteTable);
+    // Netns switching and network teardown.
+    int SwitchNetns(int fd, NetnsState target);
+    void ReleaseNetnsFds();
+    void DeleteOwnVethPair();
+    // The one dismantle path: SetupNetwork's failure rollback and Cleanup's
+    // exit teardown both run it.
+    void TeardownNetwork();
+    void CleanupDrainage();
 #endif
     // Open the executable and vet its SELinux type, returning the fd so that the
     // file checked is the file executed. Returns -1 when it must not run.
@@ -494,6 +539,16 @@ public:
     // Tool credentials fetched from SAF. first is the environment variable
     // name, second is its value.
     std::vector<std::pair<std::string, std::string>> toolCredentials_;
+    bool netnsRequired_ = false;
+    int hostNetnsFd_ = -1;
+    int sandboxNetnsFd_ = -1;
+    int networkLockDirFd_ = -1;
+    int networkAgentLockFd_ = -1;
+    // The proxy port's shared byte in the pool file, held by the monitor
+    // parent for the sandbox's runtime. Not inside NetworkResources on
+    // purpose: TeardownNetwork resets those before CleanupDrainage runs.
+    int networkPortLockFd_ = -1;
+    NetworkResources networkResources_;
 #endif
 };
 
