@@ -237,6 +237,14 @@ struct SandboxPolicyNetworkConfig {
     // DefaultAction is REQUIRED when a Network object is configured; the parser admits
     // only "deny"/"allow". NONE remains the model default for direct construction only.
     DEC_POLICY_ACTION defaultAction = DEC_POLICY_ACTION_NONE;
+    // ProxyEndpoint, "127.0.0.1:<port>". Empty = not configured. May be
+    // configured without sbxMark: the sandbox then allocates its own mark
+    // from the pool's auto-allocation range.
+    std::string proxyEndpoint;
+    // SbxMark, an agent-issued address of the pool's agent-issued range.
+    // Empty = not configured (auto-allocation). When configured it requires
+    // proxyEndpoint to be configured as well.
+    std::string sbxMark;
 };
 
 /**

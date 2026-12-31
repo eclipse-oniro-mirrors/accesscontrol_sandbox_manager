@@ -75,6 +75,12 @@ bool IsFdSameFileAsPath(int fd, const std::string &path);
 
 bool IsPcMode(bool defaultValue);
 
+// Splits a strict "ip:port" text: exactly one colon, both halves non-empty,
+// and the port a decimal number in 1..65535 (no sign, no junk digits). An
+// IPv6-shaped literal carries more colons and is refused; the ip half is
+// returned verbatim, unvalidated.
+bool SplitIpPort(const std::string &endpoint, std::string &ip, uint16_t &port);
+
 } // namespace SANDBOX
 } // namespace AccessControl
 } // namespace OHOS

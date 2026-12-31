@@ -3365,8 +3365,8 @@ HWTEST_F(ClawSandboxManagerTest, ChildAfterFork002, TestSize.Level0)
 
 /**
  * @tc.name: ChildAfterFork003
- * @tc.desc: The inherited session lock fd is closed in the child; the lock itself
- *           belongs to the parent and is not affected
+ * @tc.desc: The inherited session and network agent lock fds are closed in the
+ *           child; the locks themselves belong to the parent and are not affected
  * @tc.type: FUNC
  * @tc.require:
  */
@@ -3381,9 +3381,20 @@ HWTEST_F(ClawSandboxManagerTest, ChildAfterFork003, TestSize.Level0)
     SANDBOX_FDSAN_MARK(lockFd, SANDBOX_FDSAN_SITE_SESSION_LOCK);
     manager.sessionLockFd_ = lockFd;
 
+#ifdef CONFIG_SHELL_SANDBOX
+    int agentLockFd = open("/dev/null", O_RDWR);
+    ASSERT_GE(agentLockFd, 0);
+    SANDBOX_FDSAN_MARK(agentLockFd, SANDBOX_FDSAN_SITE_NET_AGENT_LOCK);
+    manager.networkAgentLockFd_ = agentLockFd;
+#endif
+
     EXPECT_EQ(SANDBOX_SUCCESS, manager.ChildAfterFork());
     EXPECT_EQ(-1, manager.sessionLockFd_);
     EXPECT_EQ(-1, fcntl(lockFd, F_GETFD));
+#ifdef CONFIG_SHELL_SANDBOX
+    EXPECT_EQ(-1, manager.networkAgentLockFd_);
+    EXPECT_EQ(-1, fcntl(agentLockFd, F_GETFD));
+#endif
 }
 
 /**
@@ -3529,6 +3540,118 @@ HWTEST_F(ClawSandboxManagerTest, ParentAfterFork003, TestSize.Level0)
 }
 
 #ifdef CONFIG_SHELL_SANDBOX
+/**
+ * @tc.name: ParentAfterFork004
+ * @tc.desc: The parent gives back the network handles it forked with (both
+ *           netns fds) and the child's exit
+ *           code is reported either way; a host netns fd that cannot be
+ *           entered (here: a pipe) does not stop the release
+ * @tc.type: FUNC
+ * @tc.require:
+ */
+HWTEST_F(ClawSandboxManagerTest, ParentAfterFork004, TestSize.Level0)
+{
+    constexpr int CHILD_EXIT_CODE = 9;
+
+    SandboxManager manager;
+    InitCliManager(manager, 0);
+
+    int spare[2] = {-1, -1};
+    ASSERT_EQ(0, pipe(spare));
+    manager.hostNetnsFd_ = spare[0];
+    SANDBOX_FDSAN_MARK(spare[0], SANDBOX_FDSAN_SITE_NS_NET_HOST);
+    manager.sandboxNetnsFd_ = spare[1];
+    SANDBOX_FDSAN_MARK(spare[1], SANDBOX_FDSAN_SITE_NS_NET_SANDBOX);
+
+    pid_t child = fork();
+    ASSERT_GE(child, 0);
+    if (child == 0) {
+        _exit(CHILD_EXIT_CODE);
+    }
+
+    EXPECT_EQ(CHILD_EXIT_CODE, manager.ParentAfterForkExitCode(child));
+    EXPECT_EQ(-1, manager.hostNetnsFd_);
+    EXPECT_EQ(-1, manager.sandboxNetnsFd_);
+    // Both really are closed, not just forgotten.
+    EXPECT_EQ(-1, close(spare[0]));
+    EXPECT_EQ(EBADF, errno);
+    EXPECT_EQ(-1, close(spare[1]));
+    EXPECT_EQ(EBADF, errno);
+}
+
+// ==================== Network proxy environment tests ====================
+
+/**
+ * @tc.name: ApplyNetworkProxyEnv001
+ * @tc.desc: A brought-up network writes the proxy variables: http:// for the
+ *           HTTP and grpc keys, socks5h:// for the FTP ones, bare host:port
+ *           for the rsync ones, plus NO_PROXY
+ * @tc.type: FUNC
+ * @tc.require:
+ */
+HWTEST_F(ClawSandboxManagerTest, ApplyNetworkProxyEnv001, TestSize.Level0)
+{
+    NetworkResources resources;
+    resources.active = true;
+    resources.taskGatewayIP = "10.150.0.1";
+    resources.proxyPort = 8888;
+    std::map<std::string, std::string> env;
+
+    ApplyNetworkProxyEnv(env, resources);
+
+    for (const char *key : { "HTTP_PROXY", "http_proxy", "GRPC_PROXY", "grpc_proxy" }) {
+        EXPECT_EQ("http://10.150.0.1:8888", env[key]) << key;
+    }
+    for (const char *key : { "FTP_PROXY", "ftp_proxy" }) {
+        EXPECT_EQ("socks5h://10.150.0.1:8888", env[key]) << key;
+    }
+    for (const char *key : { "RSYNC_PROXY", "rsync_proxy" }) {
+        EXPECT_EQ("10.150.0.1:8888", env[key]) << key;
+    }
+    EXPECT_EQ("localhost,127.0.0.1,::1", env["NO_PROXY"]);
+    EXPECT_EQ("localhost,127.0.0.1,::1", env["no_proxy"]);
+}
+
+/**
+ * @tc.name: ApplyNetworkProxyEnv002
+ * @tc.desc: A network that was not brought up writes nothing
+ * @tc.type: FUNC
+ * @tc.require:
+ */
+HWTEST_F(ClawSandboxManagerTest, ApplyNetworkProxyEnv002, TestSize.Level0)
+{
+    NetworkResources resources;
+    std::map<std::string, std::string> env;
+    env["KEEP"] = "value";
+
+    ApplyNetworkProxyEnv(env, resources);
+
+    EXPECT_EQ(1u, env.size());
+    EXPECT_EQ("value", env["KEEP"]);
+}
+
+/**
+ * @tc.name: ApplyNetworkProxyEnv003
+ * @tc.desc: An active network without a gateway or without a port writes
+ *           nothing: a proxy URL cannot be spelled from either
+ * @tc.type: FUNC
+ * @tc.require:
+ */
+HWTEST_F(ClawSandboxManagerTest, ApplyNetworkProxyEnv003, TestSize.Level0)
+{
+    NetworkResources resources;
+    resources.active = true;
+    resources.taskGatewayIP = "10.150.0.1";
+    std::map<std::string, std::string> env;
+    ApplyNetworkProxyEnv(env, resources);
+    EXPECT_TRUE(env.empty());
+
+    resources.proxyPort = 8888;
+    resources.taskGatewayIP.clear();
+    ApplyNetworkProxyEnv(env, resources);
+    EXPECT_TRUE(env.empty());
+}
+
 // ==================== Tool credential tests ====================
 
 /**

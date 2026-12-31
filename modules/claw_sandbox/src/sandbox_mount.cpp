@@ -2121,6 +2121,15 @@ int SandboxManager::RemoveSessionPair(const std::string &rootPath, const std::st
 
 void SandboxManager::Cleanup()
 {
+#ifdef CONFIG_SHELL_SANDBOX
+    // Network first, before the pivot_root early-out: a late-step failure in
+    // the forked child leaves it up with the netns handles still open.
+    TeardownNetwork();
+    CleanupDrainage();
+    ReleaseNetnsFds();
+    CloseNetworkLockDir();
+#endif
+
     if (pivotRootDone_) {
         /*
          * The view is not the host any more: the session root and its lock can

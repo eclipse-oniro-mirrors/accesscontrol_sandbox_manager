@@ -16,6 +16,7 @@
 #include "sandbox_op_control_parser_test.h"
 #include "sandbox_cmd_parser.h"
 #include "sandbox_error.h"
+#include "cJSON.h"
 #include <cstdint>
 #include <cstdlib>
 #include <string>
@@ -1712,6 +1713,360 @@ HWTEST_F(ClawSandboxOpControlParserTest, OperationControlTlvSerializeSuffix002, 
     EXPECT_EQ(DEC_POLICY_TLV_FILTER_RULE_ITEM, entries[objCntIdx + 6].tag);
     ASSERT_EQ(EMPTY_SUFFIX_PAYLOAD_LEN, entries[objCntIdx + 6].payload.size());
     EXPECT_EQ(0, entries[objCntIdx + 6].payload[0]);
+}
+
+// ==================== Network ProxyEndpoint/SbxMark parse tests ====================
+
+/*
+ * Helpers for the paired optional Network fields. The Network module is
+ * boot-time only, so its parse path is ParseOperationControlRuleGroups with
+ * the STARTUP phase; ParseOperationControlPolicy parses DYNAMIC and refuses a
+ * Network object outright, which is why these cases cannot reuse it the way
+ * the pattern cases above do.
+ */
+
+// The Network object body: DefaultAction (required whenever Network is
+// present) plus whichever of the paired optional fields is configured.
+// nullptr leaves a field out of the JSON, which is how the half-pair and
+// both-absent cases write themselves.
+static std::string BuildNetworkBody(const char *proxyEndpoint, const char *sbxMark)
+{
+    std::string body = "\"DefaultAction\": \"deny\"";
+    if (proxyEndpoint != nullptr) {
+        body += ", \"ProxyEndpoint\": \"" + std::string(proxyEndpoint) + "\"";
+    }
+    if (sbxMark != nullptr) {
+        body += ", \"SbxMark\": \"" + std::string(sbxMark) + "\"";
+    }
+    return body;
+}
+
+// Parse one rule group whose Network object carries the given pair, at the
+// STARTUP phase. ruleGroups is left empty whenever the policy is refused.
+static int ParseStartupNetworkPolicy(const char *proxyEndpoint, const char *sbxMark,
+    std::vector<SandboxPolicyRuleGroup> &ruleGroups)
+{
+    const std::string json =
+        "{ \"AddOperationControlRuleGroups\": [ { "
+        "\"Scope\": { \"Type\": \"self_session\" }, "
+        "\"Network\": { " + BuildNetworkBody(proxyEndpoint, sbxMark) + " } } ] }";
+    cJSON *policy = cJSON_Parse(json.c_str());
+    if (policy == nullptr) {
+        // The test payload itself must be valid JSON: a broken one fails the
+        // test outright instead of masquerading as a policy refusal.
+        ADD_FAILURE() << "test JSON does not parse: " << json;
+        return SANDBOX_ERR_CONFIG_INVALID;
+    }
+    int ret = CmdParser::ParseOperationControlRuleGroups(policy, ruleGroups,
+        SANDBOX_POLICY_PARSE_STARTUP);
+    cJSON_Delete(policy);
+    return ret;
+}
+
+/**
+ * @tc.name: ParseNetworkProxyEndpoint001
+ * @tc.desc: A paired ProxyEndpoint/SbxMark parses and lands verbatim on the
+ *           network rules. The endpoint's IP must be exactly 127.0.0.1; the
+ *           1..65535 port range is admitted on the endpoint side.
+ * @tc.type: FUNC
+ * @tc.require:
+ */
+HWTEST_F(ClawSandboxOpControlParserTest, ParseNetworkProxyEndpoint001, TestSize.Level0)
+{
+    const struct {
+        const char *proxyEndpoint;
+        const char *sbxMark;
+    } paired[] = {
+        {"127.0.0.1:8080", "10.150.0.2"},
+        {"127.0.0.1:1024", "10.150.3.2"},
+        {"127.0.0.1:65535", "10.150.31.254"},
+    };
+    for (const auto &valid : paired) {
+        std::vector<SandboxPolicyRuleGroup> ruleGroups;
+        int ret = ParseStartupNetworkPolicy(valid.proxyEndpoint, valid.sbxMark, ruleGroups);
+        ASSERT_EQ(SANDBOX_SUCCESS, ret) << valid.proxyEndpoint;
+        ASSERT_EQ(1u, ruleGroups.size());
+        EXPECT_TRUE(ruleGroups[0].hasNetwork);
+        EXPECT_EQ(DEC_POLICY_ACTION_DENY, ruleGroups[0].networkRules.defaultAction);
+        EXPECT_EQ(valid.proxyEndpoint, ruleGroups[0].networkRules.proxyEndpoint);
+        EXPECT_EQ(valid.sbxMark, ruleGroups[0].networkRules.sbxMark);
+    }
+}
+
+/**
+ * @tc.name: ParseNetworkProxyEndpoint002
+ * @tc.desc: The endpoint's IP must be exactly 127.0.0.1: another member of
+ *           the loopback /8, a routable IPv4 address or a hostname is
+ *           refused even though its ip:port form is well-formed, so the
+ *           proxy is never bound on an address other processes could reach.
+ * @tc.type: FUNC
+ * @tc.require:
+ */
+HWTEST_F(ClawSandboxOpControlParserTest, ParseNetworkProxyEndpoint002, TestSize.Level0)
+{
+    const char *notLoopback[] = {
+        "127.0.0.2:8080",     // loopback /8, but not 127.0.0.1
+        "127.4.5.6:8080",     // loopback /8, but not 127.0.0.1
+        "127.255.255.254:1",  // loopback /8, but not 127.0.0.1
+        "10.0.0.1:8080",      // private, not loopback
+        "192.168.1.1:8080",   // private again, still not loopback
+        "172.16.0.1:8080",    // RFC1918, still not loopback
+        "8.8.8.8:53",         // public
+        "0.0.0.0:8080",       // wildcard
+        "localhost:8080",     // not an IPv4 literal at all
+    };
+    for (const char *endpoint : notLoopback) {
+        std::vector<SandboxPolicyRuleGroup> ruleGroups;
+        int ret = ParseStartupNetworkPolicy(endpoint, "10.150.0.2", ruleGroups);
+        EXPECT_EQ(SANDBOX_ERR_CONFIG_INVALID, ret) << endpoint;
+        EXPECT_TRUE(ruleGroups.empty()) << endpoint;
+    }
+}
+
+/**
+ * @tc.name: ParseNetworkProxyEndpoint003
+ * @tc.desc: The endpoint must be an "ip:port" with a 1024..65535 port: a
+ *           missing port, a privileged, zero or overflowing port, a
+ *           non-numeric port, a missing IP or a colon-bearing (IPv6-shaped)
+ *           IP is refused.
+ * @tc.type: FUNC
+ * @tc.require:
+ */
+HWTEST_F(ClawSandboxOpControlParserTest, ParseNetworkProxyEndpoint003, TestSize.Level0)
+{
+    const char *malformed[] = {
+        "127.0.0.1",          // no port at all
+        "127.0.0.1:0",        // port below the range
+        "127.0.0.1:1",        // privileged: the proxy cannot bind it
+        "127.0.0.1:1023",     // still privileged
+        "127.0.0.1:65536",    // port above the range
+        "127.0.0.1:abc",      // non-numeric port
+        "127.0.0.1:12abc",    // digits then junk
+        "127.0.0.1:",         // empty port
+        ":8080",              // empty IP
+        "::1:8080",           // IPv6-shaped: the IP half would keep a colon
+        "127.0.0.1:8080:9090",
+    };
+    for (const char *endpoint : malformed) {
+        std::vector<SandboxPolicyRuleGroup> ruleGroups;
+        int ret = ParseStartupNetworkPolicy(endpoint, "10.150.0.2", ruleGroups);
+        EXPECT_EQ(SANDBOX_ERR_CONFIG_INVALID, ret) << endpoint;
+        EXPECT_TRUE(ruleGroups.empty()) << endpoint;
+    }
+}
+
+/**
+ * @tc.name: ParseNetworkProxyEndpoint004
+ * @tc.desc: A non-string JSON value for the field is refused by the field's
+ *           own type check, before any endpoint shape is looked at.
+ * @tc.type: FUNC
+ * @tc.require:
+ */
+HWTEST_F(ClawSandboxOpControlParserTest, ParseNetworkProxyEndpoint004, TestSize.Level0)
+{
+    const std::string json =
+        "{ \"AddOperationControlRuleGroups\": [ { "
+        "\"Scope\": { \"Type\": \"self_session\" }, "
+        "\"Network\": { \"DefaultAction\": \"deny\", \"ProxyEndpoint\": 8080, "
+        "\"SbxMark\": \"10.150.0.2\" } } ] }";
+    cJSON *policy = cJSON_Parse(json.c_str());
+    ASSERT_NE(nullptr, policy);
+    std::vector<SandboxPolicyRuleGroup> ruleGroups;
+    EXPECT_EQ(SANDBOX_ERR_CONFIG_INVALID,
+        CmdParser::ParseOperationControlRuleGroups(policy, ruleGroups,
+            SANDBOX_POLICY_PARSE_STARTUP));
+    EXPECT_TRUE(ruleGroups.empty());
+    cJSON_Delete(policy);
+}
+
+/**
+ * @tc.name: ParseNetworkSbxMark001
+ * @tc.desc: The mark must be an address of the pool's agent-issued range
+ *           (the first /30 subnets of 10.150.0.0/16) whose low two bits
+ *           are 10; it lands verbatim on the network rules.
+ * @tc.type: FUNC
+ * @tc.require:
+ */
+HWTEST_F(ClawSandboxOpControlParserTest, ParseNetworkSbxMark001, TestSize.Level0)
+{
+    const char *rangeMarks[] = {
+        "10.150.0.2",       // first block of the range
+        "10.150.0.6",       // the ".6" host: low bits 10 as well
+        "10.150.17.10",     // a ".10" further up
+        "10.150.31.254",    // last block of the agent-issued range
+    };
+    for (const char *mark : rangeMarks) {
+        std::vector<SandboxPolicyRuleGroup> ruleGroups;
+        int ret = ParseStartupNetworkPolicy("127.0.0.1:8080", mark, ruleGroups);
+        ASSERT_EQ(SANDBOX_SUCCESS, ret) << mark;
+        ASSERT_EQ(1u, ruleGroups.size());
+        EXPECT_TRUE(ruleGroups[0].hasNetwork);
+        EXPECT_EQ(mark, ruleGroups[0].networkRules.sbxMark);
+    }
+}
+
+/**
+ * @tc.name: ParseNetworkSbxMark002
+ * @tc.desc: A mark outside the pool's agent-issued range is refused even
+ *           with the right host bits: the other RFC 1918 ranges (a LAN
+ *           subnet among them - the collision the narrow range exists for),
+ *           loopback, public, wildcard, link-local addresses, the old pool
+ *           and the pool's own auto-allocation range alike - that range is
+ *           reserved for the sandbox's own allocation.
+ * @tc.type: FUNC
+ * @tc.require:
+ */
+HWTEST_F(ClawSandboxOpControlParserTest, ParseNetworkSbxMark002, TestSize.Level0)
+{
+    const char *outOfRange[] = {
+        "127.0.0.2",        // loopback: host bits fine, so only the range check fires
+        "8.8.8.2",          // public, host bits fine
+        "1.2.3.2",          // public
+        "0.0.0.2",          // wildcard
+        "169.254.0.2",      // link-local
+        "192.168.1.2",      // RFC 1918, a typical home LAN: refused
+        "172.16.3.2",       // RFC 1918: refused
+        "10.0.0.2",         // RFC 1918 10/8, below the range: refused
+        "10.149.255.254",   // one block below the pool
+        "10.151.0.2",       // one block above the pool
+        "10.200.0.2",       // the old pool: taken by others, no longer ours
+        "10.150.32.2",      // first auto-allocation /30: reserved, not issuable
+        "10.150.255.254",   // last auto-allocation /30: reserved as well
+    };
+    for (const char *mark : outOfRange) {
+        std::vector<SandboxPolicyRuleGroup> ruleGroups;
+        int ret = ParseStartupNetworkPolicy("127.0.0.1:8080", mark, ruleGroups);
+        EXPECT_EQ(SANDBOX_ERR_CONFIG_INVALID, ret) << mark;
+        EXPECT_TRUE(ruleGroups.empty()) << mark;
+    }
+}
+
+/**
+ * @tc.name: ParseNetworkSbxMark003
+ * @tc.desc: The mark must be a usable host address of its own /30 (low two
+ *           bits 10, the ".2"), because the gateway is derived as the block's
+ *           ".1": the network, gateway and broadcast spellings are refused
+ *           even though all are inside the range.
+ * @tc.type: FUNC
+ * @tc.require:
+ */
+HWTEST_F(ClawSandboxOpControlParserTest, ParseNetworkSbxMark003, TestSize.Level0)
+{
+    const char *wrongHostBits[] = {
+        "10.150.0.1",    // block's ".1": the derived gateway itself
+        "10.150.0.3",    // block's ".3": broadcast
+        "10.150.0.4",    // next block's ".0": network spelling
+        "10.150.0.5",    // bits 01
+        "10.150.7.7",    // bits 11
+    };
+    for (const char *mark : wrongHostBits) {
+        std::vector<SandboxPolicyRuleGroup> ruleGroups;
+        int ret = ParseStartupNetworkPolicy("127.0.0.1:8080", mark, ruleGroups);
+        EXPECT_EQ(SANDBOX_ERR_CONFIG_INVALID, ret) << mark;
+        EXPECT_TRUE(ruleGroups.empty()) << mark;
+    }
+}
+
+/**
+ * @tc.name: ParseNetworkSbxMark004
+ * @tc.desc: The mark must be a plain IPv4 literal: a short or overflowing
+ *           dotted-quad, a port-suffixed address and an empty string are
+ *           all refused.
+ * @tc.type: FUNC
+ * @tc.require:
+ */
+HWTEST_F(ClawSandboxOpControlParserTest, ParseNetworkSbxMark004, TestSize.Level0)
+{
+    const char *malformed[] = {
+        "10.150.0",       // three octets
+        "10.150.0.256",   // octet above 255
+        "10.150.0.2:80",  // a port does not belong here
+        "abc",            // not an address at all
+        "",               // configured but empty counts as configured-but-invalid
+    };
+    for (const char *mark : malformed) {
+        std::vector<SandboxPolicyRuleGroup> ruleGroups;
+        int ret = ParseStartupNetworkPolicy("127.0.0.1:8080", mark, ruleGroups);
+        EXPECT_EQ(SANDBOX_ERR_CONFIG_INVALID, ret) << mark;
+        EXPECT_TRUE(ruleGroups.empty()) << mark;
+    }
+}
+
+/**
+ * @tc.name: ParseNetworkSbxMark005
+ * @tc.desc: A non-string JSON value for the field is refused by the field's
+ *           own type check, before any mark shape is looked at.
+ * @tc.type: FUNC
+ * @tc.require:
+ */
+HWTEST_F(ClawSandboxOpControlParserTest, ParseNetworkSbxMark005, TestSize.Level0)
+{
+    const std::string json =
+        "{ \"AddOperationControlRuleGroups\": [ { "
+        "\"Scope\": { \"Type\": \"self_session\" }, "
+        "\"Network\": { \"DefaultAction\": \"deny\", \"ProxyEndpoint\": \"127.0.0.1:8080\", "
+        "\"SbxMark\": 7 } } ] }";
+    cJSON *policy = cJSON_Parse(json.c_str());
+    ASSERT_NE(nullptr, policy);
+    std::vector<SandboxPolicyRuleGroup> ruleGroups;
+    EXPECT_EQ(SANDBOX_ERR_CONFIG_INVALID,
+        CmdParser::ParseOperationControlRuleGroups(policy, ruleGroups,
+            SANDBOX_POLICY_PARSE_STARTUP));
+    EXPECT_TRUE(ruleGroups.empty());
+    cJSON_Delete(policy);
+}
+
+/**
+ * @tc.name: ParseNetworkProxyPairing001
+ * @tc.desc: A ProxyEndpoint without a SbxMark is the auto-allocation mode -
+ *           the sandbox takes an address from the pool's auto-allocation
+ *           range itself - and parses.
+ * @tc.type: FUNC
+ * @tc.require:
+ */
+HWTEST_F(ClawSandboxOpControlParserTest, ParseNetworkProxyPairing001, TestSize.Level0)
+{
+    std::vector<SandboxPolicyRuleGroup> ruleGroups;
+    int ret = ParseStartupNetworkPolicy("127.0.0.1:8080", nullptr, ruleGroups);
+    ASSERT_EQ(SANDBOX_SUCCESS, ret);
+    ASSERT_EQ(1u, ruleGroups.size());
+    EXPECT_TRUE(ruleGroups[0].hasNetwork);
+    EXPECT_EQ("127.0.0.1:8080", ruleGroups[0].networkRules.proxyEndpoint);
+    EXPECT_TRUE(ruleGroups[0].networkRules.sbxMark.empty());
+}
+
+/**
+ * @tc.name: ParseNetworkProxyPairing002
+ * @tc.desc: Both fields absent is the other legal half of the contract:
+ *           the Network object parses and the two fields stay empty.
+ * @tc.type: FUNC
+ * @tc.require:
+ */
+HWTEST_F(ClawSandboxOpControlParserTest, ParseNetworkProxyPairing002, TestSize.Level0)
+{
+    std::vector<SandboxPolicyRuleGroup> ruleGroups;
+    int ret = ParseStartupNetworkPolicy(nullptr, nullptr, ruleGroups);
+    ASSERT_EQ(SANDBOX_SUCCESS, ret);
+    ASSERT_EQ(1u, ruleGroups.size());
+    EXPECT_TRUE(ruleGroups[0].hasNetwork);
+    EXPECT_TRUE(ruleGroups[0].networkRules.proxyEndpoint.empty());
+    EXPECT_TRUE(ruleGroups[0].networkRules.sbxMark.empty());
+}
+
+/**
+ * @tc.name: ParseNetworkProxyPairing003
+ * @tc.desc: A SbxMark without a ProxyEndpoint is refused: the mark alone
+ *           says nothing to connect to. The value is individually valid, so
+ *           only the one-way pairing check can be refusing it.
+ * @tc.type: FUNC
+ * @tc.require:
+ */
+HWTEST_F(ClawSandboxOpControlParserTest, ParseNetworkProxyPairing003, TestSize.Level0)
+{
+    std::vector<SandboxPolicyRuleGroup> ruleGroups;
+    int ret = ParseStartupNetworkPolicy(nullptr, "10.150.0.2", ruleGroups);
+    EXPECT_EQ(SANDBOX_ERR_CONFIG_INVALID, ret);
+    EXPECT_TRUE(ruleGroups.empty());
 }
 
 } // namespace SANDBOX

@@ -427,7 +427,12 @@ int SandboxManager::Initialize(SandboxConfig config, const CmdInfo &cmdInfo)
 
     initialized_ = true;
     config_.nsFlags |= config_.type == "cli" ? CLONE_NEWNET : 0;
-#ifndef CONFIG_SHELL_SANDBOX
+#ifdef CONFIG_SHELL_SANDBOX
+    netnsRequired_ = FindNetworkProxyRules() != nullptr;
+    if (netnsRequired_) {
+        config_.nsFlags |= CLONE_NEWNET;
+    }
+#else
     config_.nsFlags |= CLONE_NEWNET;
 #endif
     return SANDBOX_SUCCESS;
@@ -529,8 +534,21 @@ int SandboxManager::ExecuteMountSteps()
         // Before the namespaces and the mount work on purpose: the launch's own
         // cost counts against the session limits.
         &SandboxManager::ApplyResourceCgroup,
+#ifdef CONFIG_SHELL_SANDBOX
+        &SandboxManager::SaveHostNetns,
+#endif
         &SandboxManager::UnshareNamespaces,
+#ifdef CONFIG_SHELL_SANDBOX
+        &SandboxManager::SaveSandboxNetns,
+#endif
         &SandboxManager::MountNewRoot,
+#ifdef CONFIG_SHELL_SANDBOX
+        &SandboxManager::OpenNetworkLockDir,
+        // Before the fork on purpose: the monitor parent holds the subnet
+        // lease fd for the sandbox's whole runtime; the exec'd child would
+        // drop an O_CLOEXEC fd and free the subnet under a live sandbox.
+        &SandboxManager::LeaseNetworkSubnet,
+#endif
         &SandboxManager::ExecuteMountPlan,
         // Links are not part of the plan: their sources only exist once the
         // binds are attached, so they are validated and created afterwards.
@@ -560,6 +578,9 @@ int SandboxManager::ExecuteMountSteps()
 
         &SandboxManager::ForkAfterUnshare,
         &SandboxManager::MountProcFs,
+#ifdef CONFIG_SHELL_SANDBOX
+        &SandboxManager::SetupNetwork,
+#endif
     };
 
     for (auto step : steps) {
@@ -2029,6 +2050,20 @@ void SandboxManager::ParentAfterFork(pid_t pid)
     _exit(ParentAfterForkExitCode(pid));
 }
 
+#ifdef CONFIG_SHELL_SANDBOX
+// The OFD agent lock is shared across fork. Drop the child's copy so only the
+// supervisor parent owns the liveness lock and can release it.
+static void DropInheritedAgentLock(int &lockFd)
+{
+    if (lockFd >= 0) {
+        SANDBOX_LOGI("ForkAfterUnshare: child pid=%{public}d closed inherited network agent "
+                     "lock fd=%{public}d", getpid(), lockFd);
+        SANDBOX_FDSAN_CLOSE(lockFd, SANDBOX_FDSAN_SITE_NET_AGENT_LOCK);
+        lockFd = -1;
+    }
+}
+#endif
+
 int SandboxManager::ChildAfterFork()
 {
     /*
@@ -2036,10 +2071,16 @@ int SandboxManager::ChildAfterFork()
      * its own, the pipe still has a writer, and dropping the parent's end would
      * never surface as EOF. The child would wait on itself.
      */
-    if (startGateWriteFd_ >= 0) {
-        SANDBOX_FDSAN_CLOSE(startGateWriteFd_, SANDBOX_FDSAN_SITE_START_GATE_WRITE);
-        startGateWriteFd_ = -1;
-    }
+    CloseStartGate();
+#ifdef CONFIG_SHELL_SANDBOX
+    DropInheritedAgentLock(networkAgentLockFd_);
+    // The subnet lease's holder is the monitor, never the sandbox: drop the
+    // inherited fd before anything else runs, so it cannot leak into the
+    // sandboxed command even if a future step forgets to close it.
+    DropInheritedSubnetLease();
+    // The port lease's holder is the monitor too, for the same reason.
+    DropInheritedPortLock();
+#endif
 
     if (monitorSocketFd_ >= 0) {
         SANDBOX_FDSAN_CLOSE(monitorSocketFd_, SANDBOX_FDSAN_SITE_MONITOR_SOCKET);
@@ -2320,6 +2361,10 @@ int SandboxManager::ApplyEnvironment()
     size_t overrideRejectedBlocked = 0;
     size_t overrideRejectedInvalid = 0;
     SanitizeOverrideEnv(sanitizedEnv, overrideAccepted, overrideRejectedBlocked, overrideRejectedInvalid);
+
+#ifdef CONFIG_SHELL_SANDBOX
+    ApplyNetworkProxyEnv(sanitizedEnv, networkResources_);
+#endif
 
     sanitizedEnv[CLAW_SANDBOX_ENV_KEY] = CLAW_SANDBOX_ENV_VALUE;
 

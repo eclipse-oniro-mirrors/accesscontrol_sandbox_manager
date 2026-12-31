@@ -83,14 +83,21 @@ ohos_unittest("claw_sandbox_test") {
     defines += [ "CONFIG_SHELL_SANDBOX" ]
     # DEC/AgentLock op-control sources and their tests only exist in shell-sandbox
     # builds; the op-control cases inside claw_sandbox_cmd_parser_test.cpp are
-    # guarded there by #ifdef CONFIG_SHELL_SANDBOX.
+    # guarded there by #ifdef CONFIG_SHELL_SANDBOX. The network code is the
+    # same: ExecuteMountSteps calls its steps only under this ifdef.
     sources += [
       "${sandbox_manager_path}/modules/claw_sandbox/src/sandbox_op_control_deliver.cpp",
       "${sandbox_manager_path}/modules/claw_sandbox/src/sandbox_glob_pattern.cpp",
       "${sandbox_manager_path}/modules/claw_sandbox/src/sandbox_op_control_parser.cpp",
+      "${sandbox_manager_path}/modules/claw_sandbox/src/network/sandbox_net.cpp",
+      "${sandbox_manager_path}/modules/claw_sandbox/src/network/sandbox_netlink.cpp",
+      "${sandbox_manager_path}/modules/claw_sandbox/src/network/sandbox_xt.cpp",
+      "${sandbox_manager_path}/modules/claw_sandbox/src/network/sandbox_xt_apply.cpp",
       "unittest/src/sandbox_op_control_deliver_test.cpp",
       "unittest/src/sandbox_glob_pattern_test.cpp",
       "unittest/src/sandbox_op_control_parser_test.cpp",
+      "unittest/src/claw_sandbox_netlink_test.cpp",
+      "unittest/src/claw_sandbox_xt_test.cpp",
     ]
   }
 
